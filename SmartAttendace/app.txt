@@ -1,0 +1,434 @@
+import tkinter as tk
+from tkinter import messagebox, ttk
+import os, cv2, sqlite3, datetime
+import numpy as np
+
+DB_FILE = "attendance.db"
+DATASET_DIR = "dataset"
+MODEL_FILE = "face_model.xml"
+
+# ---------------- Database ----------------
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS students (
+            id INTEGER PRIMARY KEY,
+            name TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS attendance (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER,
+            subject TEXT,
+            timestamp TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS timetable (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER,
+            subject TEXT,
+            day TEXT,
+            start_time TEXT,
+            end_time TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+# ---------------- Helpers ----------------
+def time_in_range(start_time, end_time, check_time):
+    """
+    Return True if check_time (a datetime.time) is within the interval
+    start_time -> end_time. Supports overnight ranges where start_time > end_time.
+    """
+    if start_time <= end_time:
+        return start_time <= check_time <= end_time
+    else:  # overnight: e.g., 23:30 - 00:30
+        return check_time >= start_time or check_time <= end_time
+
+# ---------------- Face Recognition ----------------
+def load_model():
+    if not os.path.exists(MODEL_FILE):
+        messagebox.showerror("Error", "Train the model first!")
+        return None
+    recognizer = cv2.face.LBPHFaceRecognizer_create()
+    recognizer.read(MODEL_FILE)
+    return recognizer
+
+# ---------------- Register ----------------
+def register_student():
+    student_id = entry_id.get().strip()
+    name = entry_name.get().strip()
+
+    if not student_id or not name:
+        messagebox.showerror("Error", "Please enter both ID and Name")
+        return
+
+    folder = os.path.join(DATASET_DIR, student_id)
+    os.makedirs(folder, exist_ok=True)
+
+    cap = cv2.VideoCapture(0)
+    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+
+    count = 0
+    messagebox.showinfo("Info", "Webcam started. Look at the camera. (Will capture 10 face images)")
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, 1.3, 5)
+
+        for (x, y, w, h) in faces:
+            face_img = cv2.resize(gray[y:y+h, x:x+w], (200, 200))
+            cv2.imwrite(os.path.join(folder, f"{name}_{count+1}.jpg"), face_img)
+
+            count += 1
+            cv2.rectangle(frame, (x,y),(x+w,y+h), (0,255,0), 2)
+            cv2.putText(frame, f"Captured {count}/10", (x,y-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
+
+        cv2.imshow("Registering Student - Press q to quit", frame)
+
+        if cv2.waitKey(1) & 0xFF == ord('q') or count >= 10:
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+    conn = init_db()
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR REPLACE INTO students (id, name) VALUES (?, ?)", (student_id, name))
+    conn.commit()
+    conn.close()
+
+    messagebox.showinfo("Success", f"{name} registered successfully with {count} images!")
+
+# ---------------- Timetable ----------------
+def add_timetable():
+    student_id = entry_tt_id.get().strip()
+    subject = entry_subject.get().strip()
+    day = entry_day.get().strip().capitalize()
+    start = entry_start.get().strip()
+    end = entry_end.get().strip()
+
+    if not student_id or not subject or not day or not start or not end:
+        messagebox.showerror("Error", "Fill all timetable fields")
+        return
+
+    try:
+        datetime.datetime.strptime(start, "%H:%M")
+        datetime.datetime.strptime(end, "%H:%M")
+    except ValueError:
+        messagebox.showerror("Error", "Time must be in HH:MM 24-hour format")
+        return
+
+    conn = init_db()
+    cursor = conn.cursor()
+
+    # Check duplicate
+    cursor.execute("""
+        SELECT 1 FROM timetable
+        WHERE student_id=? AND subject=? AND day=? AND start_time=? AND end_time=?
+    """, (student_id, subject, day, start, end))
+
+    if cursor.fetchone():
+        messagebox.showwarning("Warning", "Already in timetable")
+        conn.close()
+        return
+
+    cursor.execute("""
+        INSERT INTO timetable (student_id, subject, day, start_time, end_time)
+        VALUES (?, ?, ?, ?, ?)
+    """, (student_id, subject, day, start, end))
+    conn.commit()
+    conn.close()
+    messagebox.showinfo("Success", "Timetable added successfully!")
+
+def view_timetable():
+    # Clear existing rows
+    for row in tree.get_children():
+        tree.delete(row)
+
+    conn = init_db()
+    cursor = conn.cursor()
+
+    today_name = datetime.datetime.now().strftime("%A")
+    today_date = datetime.datetime.now().strftime("%Y-%m-%d")
+    now_time = datetime.datetime.now().time()
+
+    # Fetch all timetable entries
+    cursor.execute("""
+        SELECT t.student_id, s.name, t.subject, t.start_time, t.end_time, t.day
+        FROM timetable t
+        JOIN students s ON t.student_id = s.id
+        ORDER BY t.day, t.start_time
+    """)
+    rows = cursor.fetchall()
+
+    for student_id, name, subject, start, end, day in rows:
+        start_time = datetime.datetime.strptime(start, "%H:%M").time()
+        end_time = datetime.datetime.strptime(end, "%H:%M").time()
+
+        if day == today_name:
+            # Get the latest attendance timestamp for today (if any)
+            cursor.execute("""
+                SELECT timestamp FROM attendance
+                WHERE student_id=? AND subject=? AND date(timestamp)=?
+                ORDER BY timestamp DESC LIMIT 1
+            """, (student_id, subject, today_date))
+            row = cursor.fetchone()
+
+            attended = False
+            if row and row[0]:
+                try:
+                    ts = datetime.datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+                    attended = time_in_range(start_time, end_time, ts.time())
+                except Exception:
+                    attended = False
+
+            # Determine whether we're currently in the session
+            in_class_now = time_in_range(start_time, end_time, now_time)
+
+            if not in_class_now:
+                # Not currently in session -> either before or after
+                if start_time <= end_time:
+                    if now_time < start_time:
+                        status = "Class not started"
+                    else:
+                        status = "Present" if attended else "Absent"
+                else:
+                    # overnight session (start > end): e.g., 23:00 - 01:00
+                    if end_time < now_time < start_time:
+                        status = "Class not started"
+                    else:
+                        status = "Present" if attended else "Absent"
+            else:
+                # Currently inside session window
+                status = "Present" if attended else "Ongoing"
+        else:
+            status = "-"
+
+        tree.insert("", tk.END, values=(student_id, name, subject, start, end, status))
+
+    conn.close()
+
+# ---------------- Attendance ----------------
+def take_attendance():
+    recognizer = load_model()
+    if recognizer is None:
+        return
+
+    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    conn = init_db()
+    cap = cv2.VideoCapture(0)
+    messagebox.showinfo("Info", "Attendance session started. Press 'q' to quit.")
+
+    marked_sessions = set()  # Track (student_id, subject, start, end) already marked in this session
+    already_printed = set()   # Prevent repeated messages for unknown/outside scans
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, 1.3, 5)
+
+        for (x, y, w, h) in faces:
+            face_img = cv2.resize(gray[y:y+h, x:x+w], (200,200))
+
+            # Predict
+            label, confidence = recognizer.predict(face_img)
+            cursor = conn.cursor()
+            cursor.execute("SELECT name FROM students WHERE id=?", (label,))
+            result = cursor.fetchone()
+
+            if confidence < 90 and result:
+                student_id = label
+                name = result[0]
+
+                now = datetime.datetime.now()
+                now_time = now.time()
+                today = now.strftime("%A")
+
+                # Fetch timetable for this student for today's sessions
+                cursor.execute("""
+                    SELECT subject, start_time, end_time
+                    FROM timetable
+                    WHERE student_id=? AND day=?
+                """, (student_id, today))
+                timetable = cursor.fetchall()
+
+                marked_this_scan = False
+
+                for subject, start, end in timetable:
+                    start_time = datetime.datetime.strptime(start, "%H:%M").time()
+                    end_time = datetime.datetime.strptime(end, "%H:%M").time()
+
+                    # Only allow marking if current time is within class session (supports overnight)
+                    if time_in_range(start_time, end_time, now_time):
+                        session_key = (student_id, subject, start, end)
+
+                        # Check DB if already marked for this specific session today by checking latest timestamp
+                        cursor.execute("""
+                            SELECT timestamp FROM attendance
+                            WHERE student_id=? AND subject=? AND date(timestamp)=?
+                            ORDER BY timestamp DESC LIMIT 1
+                        """, (student_id, subject, now.strftime("%Y-%m-%d")))
+                        last = cursor.fetchone()
+                        already_marked = False
+                        if last and last[0]:
+                            try:
+                                last_ts = datetime.datetime.strptime(last[0], "%Y-%m-%d %H:%M:%S")
+                                already_marked = time_in_range(start_time, end_time, last_ts.time())
+                            except Exception:
+                                already_marked = False
+
+                        if already_marked or session_key in marked_sessions:
+                            if session_key not in already_printed:
+                                print(f"⚠ {name} ({student_id}) already marked present for {subject} ({start}-{end})")
+                                already_printed.add(session_key)
+                        else:
+                            timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+                            cursor.execute("""
+                                INSERT INTO attendance (student_id, subject, timestamp)
+                                VALUES (?, ?, ?)
+                            """, (student_id, subject, timestamp))
+                            conn.commit()
+                            marked_sessions.add(session_key)
+                            print(f"✅ Attendance marked for {name} ({student_id}) in {subject} ({start}-{end})")
+
+                            # Popup notification
+                            popup = tk.Toplevel()
+                            popup.configure(bg='blue')
+                            popup.geometry("400x200+500+250")
+                            popup.overrideredirect(True)
+                            tk.Label(
+                                popup,
+                                text=f"{name} ({student_id}) marked present for {subject}!",
+                                font=("Helvetica", 20),
+                                bg="blue", fg="white"
+                            ).pack(expand=True)
+                            popup.after(2000, popup.destroy)
+
+                        marked_this_scan = True
+                        break
+
+                if not marked_this_scan:
+                    if student_id not in already_printed:
+                        if timetable:
+                            print(f"⚠ {name} scanned outside class sessions.")
+                        else:
+                            print(f"⚠ {name} has no class today.")
+                        already_printed.add(student_id)
+
+            else:
+                name = "Unknown"
+
+            cv2.rectangle(frame, (x,y),(x+w,y+h), (0,255,0),2)
+            conf_text = int(confidence) if isinstance(confidence, (int, float, np.number)) else 0
+            cv2.putText(frame, f"{name} ({conf_text})", (x,y-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0),2)
+
+        cv2.imshow("Attendance", frame)
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+    conn.close()
+    messagebox.showinfo("Info", "Attendance session ended.")
+
+# ---------------- GUI ----------------
+root = tk.Tk()
+root.title("Smart Attendance System")
+root.geometry("900x600")
+root.configure(bg="#000080")
+
+main_frame = tk.Frame(root, bg="#000080")
+main_frame.pack(fill="both", expand=True)
+
+menu_frame = tk.Frame(main_frame, width=220, bg="#000080")
+menu_frame.pack(side="left", fill="y")
+
+content_frame = tk.Frame(main_frame, bg="white")
+content_frame.pack(side="right", expand=True, fill="both")
+
+pages = {}
+def show_page(name):
+    pages[name].tkraise()
+    if name == "timetable":
+        view_timetable()
+
+# ===== PAGE 1: Attendance =====
+page_attendance = tk.Frame(content_frame, bg="white")
+page_attendance.place(relwidth=1, relheight=1)
+tk.Label(page_attendance, text="TAKE ATTENDANCE", font=("Arial", 18), bg="white").pack(pady=20)
+tk.Button(page_attendance, text="Start Attendance", command=take_attendance,
+          bg="green", fg="white", width=20, height=2).pack(pady=50)
+pages["attendance"] = page_attendance
+
+# ===== PAGE 2: Register =====
+page_register = tk.Frame(content_frame, bg="white")
+page_register.place(relwidth=1, relheight=1)
+tk.Label(page_register, text="REGISTER STUDENT", font=("Arial", 18), bg="white").pack(pady=10)
+tk.Label(page_register, text="Student ID").pack()
+entry_id = tk.Entry(page_register)
+entry_id.pack()
+tk.Label(page_register, text="Student Name").pack()
+entry_name = tk.Entry(page_register)
+entry_name.pack()
+tk.Button(page_register, text="Register & Capture", command=register_student).pack(pady=20)
+pages["register"] = page_register
+
+# ===== PAGE 3: Timetable =====
+page_timetable = tk.Frame(content_frame, bg="white")
+page_timetable.place(relwidth=1, relheight=1)
+tk.Label(page_timetable, text="TIMETABLE MANAGEMENT", font=("Arial", 18), bg="white").pack(pady=10)
+tk.Label(page_timetable, text="Student ID").pack()
+entry_tt_id = tk.Entry(page_timetable)
+entry_tt_id.pack()
+tk.Label(page_timetable, text="Subject").pack()
+entry_subject = tk.Entry(page_timetable)
+entry_subject.pack()
+tk.Label(page_timetable, text="Day").pack()
+entry_day = tk.Entry(page_timetable)
+entry_day.pack()
+tk.Label(page_timetable, text="Start Time (HH:MM)").pack()
+entry_start = tk.Entry(page_timetable)
+entry_start.pack()
+tk.Label(page_timetable, text="End Time (HH:MM)").pack()
+entry_end = tk.Entry(page_timetable)
+entry_end.pack()
+tk.Button(page_timetable, text="Add Timetable", command=add_timetable).pack(pady=10)
+tk.Button(page_timetable, text="View Timetable", command=view_timetable).pack(pady=10)
+
+columns = ("StudentID", "Name", "Subject", "Start", "End", "Status")
+tree = ttk.Treeview(page_timetable, columns=columns, show="headings")
+for col in columns:
+    tree.heading(col, text=col)
+tree.pack(expand=True, fill="both", pady=20)
+pages["timetable"] = page_timetable
+
+# Show default page
+show_page("attendance")
+
+# ===== MENU BUTTONS =====
+btn_style = {
+    "bg": "#1E90FF",
+    "fg": "white",
+    "font": ("Arial", 10, "bold"),
+    "width": 18,
+    "height": 2
+}
+tk.Button(menu_frame, text="TAKE ATTENDANCE", command=lambda: show_page("attendance"), **btn_style).pack(pady=15)
+tk.Button(menu_frame, text="REGISTER STUDENT", command=lambda: show_page("register"), **btn_style).pack(pady=15)
+tk.Button(menu_frame, text="VIEW TIMETABLE", command=lambda: show_page("timetable"), **btn_style).pack(pady=15)
+tk.Button(menu_frame, text="EXIT", command=root.destroy, **btn_style).pack(pady=15)
+
+root.mainloop()
